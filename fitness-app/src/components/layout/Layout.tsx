@@ -7,7 +7,6 @@ import {
   TrendingUp,
   ClipboardCheck,
   User,
-  Smile,
   Sun,
   Moon,
 } from 'lucide-react'
@@ -18,7 +17,6 @@ const navItems = [
   { to: '/program', label: 'Plan', icon: ListChecks },
   { to: '/checkin', label: 'Check-in', icon: ClipboardCheck },
   { to: '/progress', label: 'Progreso', icon: TrendingUp },
-  { to: '/facial', label: 'Facial', icon: Smile },
   { to: '/profile', label: 'Perfil', icon: User },
 ]
 

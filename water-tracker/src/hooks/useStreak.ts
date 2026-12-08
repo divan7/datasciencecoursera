@@ -5,26 +5,31 @@ import {
   applyCompletion,
   applyLoss,
   applySaver,
+  formatDate,
+  resolveGap,
   saversRemaining,
   streakStatus,
+  type PendingDay,
   type StreakData,
 } from '../utils/streakRules';
 
-export interface PendingDay {
-  date: string;
-  totalMl: number;
-  goalMl: number;
+export interface StreakNotice {
+  saved: string[];
+  lost: boolean;
 }
 
 function streakKey(userId: string | null) {
   return `aquavital-streak-${userId ?? 'local'}`;
 }
 
+function noticeKey(userId: string | null) {
+  return `aquavital-streak-notice-${userId ?? 'local'}`;
+}
+
 const LEGACY_KEY = 'aquavital-streak';
 
 function todayDate() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return formatDate(new Date());
 }
 
 function emptyStreak(): StreakData {
@@ -51,37 +56,69 @@ function persistStreak(userId: string | null, updated: StreakData) {
     });
 }
 
-// Total del día indicado: el mayor entre lo guardado en el dispositivo y Supabase,
-// para no perjudicar al usuario si alguno de los dos quedó incompleto.
-async function fetchDayTotal(userId: string | null, date: string): Promise<number> {
+function intakeStorageKey(date: string) {
   const [y, m, d] = date.split('-').map(Number);
-  let local = 0;
-  try {
-    const stored = localStorage.getItem(`aquavital-intake-${y}-${m}-${d}`);
-    if (stored) {
-      local = (JSON.parse(stored) as { amount_ml: number }[]).reduce((s, l) => s + l.amount_ml, 0);
-    }
-  } catch { /* ignore */ }
+  return `aquavital-intake-${y}-${m}-${d}`;
+}
 
-  if (!userId || !isSupabaseConfigured || !supabase) return local;
+function goalStorageKey(date: string) {
+  return `aquavital-goal-${date}`;
+}
 
-  const start = new Date(y, m - 1, d, 0, 0, 0, 0);
-  const end = new Date(y, m - 1, d, 23, 59, 59, 999);
+// Total por día entre from y to: el mayor entre lo guardado en el dispositivo y Supabase,
+// para no perjudicar al usuario si alguno de los dos quedó incompleto.
+async function fetchRangeTotals(
+  userId: string | null,
+  from: string,
+  to: string,
+): Promise<Record<string, number>> {
+  const totals: Record<string, number> = {};
+  for (let day = from; day <= to; day = addDays(day, 1)) {
+    try {
+      const stored = localStorage.getItem(intakeStorageKey(day));
+      if (stored) {
+        totals[day] = (JSON.parse(stored) as { amount_ml: number }[]).reduce((s, l) => s + l.amount_ml, 0);
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (!userId || !isSupabaseConfigured || !supabase) return totals;
+
+  const [fy, fm, fd] = from.split('-').map(Number);
+  const [ty, tm, td] = to.split('-').map(Number);
   const { data, error } = await supabase
     .from('water_intake')
-    .select('amount_ml')
+    .select('amount_ml, logged_at')
     .eq('user_id', userId)
-    .gte('logged_at', start.toISOString())
-    .lte('logged_at', end.toISOString());
-  if (error || !data) return local;
-  const remote = (data as { amount_ml: number }[]).reduce((s, l) => s + l.amount_ml, 0);
-  return Math.max(local, remote);
+    .gte('logged_at', new Date(fy, fm - 1, fd, 0, 0, 0, 0).toISOString())
+    .lte('logged_at', new Date(ty, tm - 1, td, 23, 59, 59, 999).toISOString());
+  if (error || !data) return totals;
+
+  const remote: Record<string, number> = {};
+  for (const row of data as { amount_ml: number; logged_at: string }[]) {
+    const day = formatDate(new Date(row.logged_at));
+    remote[day] = (remote[day] ?? 0) + row.amount_ml;
+  }
+  for (const [day, ml] of Object.entries(remote)) {
+    totals[day] = Math.max(totals[day] ?? 0, ml);
+  }
+  return totals;
+}
+
+function loadGoals(from: string, to: string): Record<string, number> {
+  const goals: Record<string, number> = {};
+  for (let day = from; day <= to; day = addDays(day, 1)) {
+    const stored = Number(localStorage.getItem(goalStorageKey(day)));
+    if (stored > 0) goals[day] = stored;
+  }
+  return goals;
 }
 
 export function useStreak(totalMl: number, goalMl: number, userId: string | null) {
   const [data, setData] = useState<StreakData>(emptyStreak);
   const [streakLoaded, setStreakLoaded] = useState(false);
   const [pending, setPending] = useState<PendingDay | null>(null);
+  const [notice, setNotice] = useState<StreakNotice | null>(null);
 
   const loadedForRef = useRef<string | null | undefined>(undefined);
   const checkedForRef = useRef<string | null>(null);
@@ -100,6 +137,13 @@ export function useStreak(totalMl: number, goalMl: number, userId: string | null
     // Reset crossing tracker on every user change so stale values don't
     // block legitimate goal completions in the new session.
     prevTotalMlRef.current = 0;
+
+    try {
+      const storedNotice = localStorage.getItem(noticeKey(userId));
+      setNotice(storedNotice ? (JSON.parse(storedNotice) as StreakNotice) : null);
+    } catch {
+      setNotice(null);
+    }
 
     const key = streakKey(userId);
 
@@ -141,28 +185,45 @@ export function useStreak(totalMl: number, goalMl: number, userId: string | null
 
   const today = todayDate();
 
-  // Ayer quedó sin completar y la racha sigue viva hasta el fin de hoy:
-  // se calcula cuánto faltó para que el usuario decida (confirmar, salvavidas o perder).
+  // La meta de cada día se guarda para evaluar después ese día con la meta que tenía.
+  useEffect(() => {
+    if (goalMl > 0) localStorage.setItem(goalStorageKey(today), String(goalMl));
+  }, [goalMl, today]);
+
+  // Si hay días sin registrar en la racha, se recalculan con las tomas reales:
+  // los que llegaron a la meta se acreditan, los demás usan salvavidas automáticamente
+  // y solo ayer (faltante menor al 20%) queda pendiente de confirmación.
   useEffect(() => {
     if (!streakLoaded || goalMl <= 0) return;
-    if (streakStatus(dataRef.current.lastCompletedDate, today) !== 'at-risk') return;
+    const current = dataRef.current;
+    const status = streakStatus(current.lastCompletedDate, today);
+    if (status !== 'at-risk' && status !== 'broken') return;
 
-    const missed = addDays(today, -1);
-    const checkKey = `${userId}|${missed}`;
+    const checkKey = `${userId}|${today}`;
     if (checkedForRef.current === checkKey) return;
     checkedForRef.current = checkKey;
 
-    fetchDayTotal(userId, missed).then((total) => {
-      const current = dataRef.current;
-      if (streakStatus(current.lastCompletedDate, today) !== 'at-risk') return;
-      if (total >= goalMl) {
-        // Ayer sí llegó a la meta pero no quedó registrado en la racha.
-        const updated = applyCompletion(current, missed);
-        setData(updated);
-        persistStreak(userId, updated);
-        return;
+    const from = addDays(current.lastCompletedDate!, 1);
+    const to = addDays(today, -1);
+    fetchRangeTotals(userId, from, to).then((totals) => {
+      const latest = dataRef.current;
+      if (latest.lastCompletedDate !== current.lastCompletedDate) return;
+
+      const result = resolveGap(latest, totals, loadGoals(from, to), goalMl, today);
+      const changed = JSON.stringify(result.data) !== JSON.stringify(latest);
+      if (changed) {
+        setData(result.data);
+        persistStreak(userId, result.data);
       }
-      setPending({ date: missed, totalMl: total, goalMl });
+      setPending(result.pending);
+
+      const saved = result.events.filter((e) => e.outcome === 'saver').map((e) => e.date);
+      const lost = result.events.some((e) => e.outcome === 'lost');
+      if (saved.length > 0 || lost) {
+        const next = { saved, lost };
+        setNotice(next);
+        localStorage.setItem(noticeKey(userId), JSON.stringify(next));
+      }
     });
   }, [streakLoaded, goalMl, today, userId, data.lastCompletedDate]);
 
@@ -173,9 +234,10 @@ export function useStreak(totalMl: number, goalMl: number, userId: string | null
     if (!streakLoaded) return;
 
     const d = dataRef.current;
-    // Hoy no cuenta hasta resolver ayer; al resolverlo cambia lastCompletedDate
-    // y este efecto vuelve a correr con el cruce de meta aún sin consumir.
-    if (streakStatus(d.lastCompletedDate, today) === 'at-risk') return;
+    // Hoy no cuenta hasta resolver los días anteriores; al resolverlos cambia
+    // lastCompletedDate y este efecto vuelve a correr con el cruce de meta sin consumir.
+    const status = streakStatus(d.lastCompletedDate, today);
+    if (status === 'at-risk' || status === 'broken') return;
 
     const prev = prevTotalMlRef.current;
     prevTotalMlRef.current = totalMl;
@@ -202,7 +264,7 @@ export function useStreak(totalMl: number, goalMl: number, userId: string | null
 
   function spendSaver() {
     if (!pending) return;
-    resolve(applySaver(dataRef.current, pending.date, today));
+    resolve(applySaver(dataRef.current, pending.date));
   }
 
   function acceptLoss() {
@@ -210,11 +272,15 @@ export function useStreak(totalMl: number, goalMl: number, userId: string | null
     resolve(applyLoss(dataRef.current));
   }
 
+  function dismissNotice() {
+    setNotice(null);
+    localStorage.removeItem(noticeKey(userId));
+  }
+
   const status = streakStatus(data.lastCompletedDate, today);
-  const streakBroken = status === 'broken';
   const atRisk = status === 'at-risk';
 
-  const currentStreak = streakBroken ? 0 : data.currentStreak;
+  const currentStreak = data.currentStreak;
   const todayCompleted = data.lastCompletedDate === today;
 
   const MILESTONES = [3, 21, 66];
@@ -237,9 +303,10 @@ export function useStreak(totalMl: number, goalMl: number, userId: string | null
     currentStreak,
     longestStreak: data.longestStreak,
     todayCompleted,
-    streakBroken,
     atRisk,
     pending,
+    notice,
+    dismissNotice,
     saversRemaining: saversRemaining(data, today),
     confirmForgot,
     spendSaver,

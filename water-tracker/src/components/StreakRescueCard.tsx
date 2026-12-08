@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { LifeBuoy } from 'lucide-react';
-import { MAX_SAVERS_PER_MONTH, isWithinGrace } from '../utils/streakRules';
-import type { PendingDay } from '../hooks/useStreak';
+import { MAX_SAVERS_PER_MONTH, isWithinGrace, type PendingDay } from '../utils/streakRules';
 
 interface Props {
   pending: PendingDay;
@@ -39,7 +38,7 @@ export function StreakRescueCard({
         <>
           <p className="text-white/70 text-sm leading-snug">
             Ayer registraste {pending.totalMl} ml ({pct}% de tu meta); te faltaron {missingMl} ml.
-            ¿Olvidaste registrar alguna toma? Tienes hasta el final de hoy para confirmarlo.
+            ¿Olvidaste registrar alguna toma? Confírmalo hoy; si no respondes, mañana usaremos un salvavidas automáticamente para cuidar tu racha.
           </p>
           <div className="flex flex-col gap-2">
             <button

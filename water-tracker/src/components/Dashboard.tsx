@@ -8,6 +8,7 @@ import { IntakeTimeline } from './IntakeTimeline';
 import { ReminderCard } from './ReminderCard';
 import { HabitCard } from './HabitCard';
 import { StreakRescueCard } from './StreakRescueCard';
+import { StreakNoticeBanner } from './StreakNoticeBanner';
 import { DailyMessage } from './DailyMessage';
 import { PlanCard } from './PlanCard';
 import { useIntake } from '../hooks/useIntake';
@@ -201,6 +202,16 @@ export function Dashboard({ profile, plan, journal, userId, onEditProfile, onLog
 
       {/* Scrollable content */}
       <div className="flex-1 overflow-y-auto px-4 pb-10 space-y-4" style={{ scrollbarWidth: 'none' }}>
+
+        {/* Salvavidas usados automáticamente */}
+        {streak.notice && (
+          <StreakNoticeBanner
+            notice={streak.notice}
+            currentStreak={streak.currentStreak}
+            saversRemaining={streak.saversRemaining}
+            onDismiss={streak.dismissNotice}
+          />
+        )}
 
         {/* Decisión sobre el día anterior sin completar */}
         {streak.pending && (
